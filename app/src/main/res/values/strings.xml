@@ -23,4 +23,22 @@
     <string name="config_calendar_label">Calendar</string>
     <string name="set">Set</string>
     <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="config_presets_label">Presets</string>
+    <string name="config_preset_save">Save…</string>
+    <string name="config_preset_load">Load…</string>
+    <string name="config_preset_import">Import…</string>
+    <string name="config_preset_export">Export…</string>
+    <string name="config_preset_save_title">Save preset</string>
+    <string name="config_preset_load_title">Load preset</string>
+    <string name="config_preset_name_label">Preset name</string>
+    <string name="config_preset_overwrite_hint">A preset with this name will be replaced.</string>
+    <string name="config_preset_empty">No saved presets yet.</string>
+    <string name="config_preset_saved">Saved preset “%1$s”</string>
+    <string name="config_preset_none_to_export">No presets to export — save one first.</string>
+    <string name="config_preset_exported">Presets exported</string>
+    <string name="config_preset_export_failed">Export failed</string>
+    <string name="config_preset_imported">Imported %1$d preset(s)</string>
+    <string name="config_preset_import_failed">Import failed — not a valid presets file.</string>
 </resources>

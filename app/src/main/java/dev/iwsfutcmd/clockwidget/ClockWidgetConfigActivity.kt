@@ -2,7 +2,12 @@ package dev.iwsfutcmd.clockwidget
 
 import android.app.WallpaperManager
 import android.appwidget.AppWidgetManager
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.glance.appwidget.GlanceAppWidgetManager
 import kotlinx.coroutines.launch
 import android.graphics.Bitmap
@@ -35,6 +40,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -168,6 +174,94 @@ private fun ConfigScreen(widgetId: Int) {
     var numeralFontSize by remember { mutableFloatStateOf(prefs.numeralFontSize) }
     var handLength by remember { mutableFloatStateOf(prefs.handLength) }
     var numeralRotation by remember { mutableStateOf(prefs.numeralRotation) }
+
+    // ── Presets ────────────────────────────────────────────────────────────────
+    val store = remember { PresetStore(context) }
+
+    // Capture every setting the user can edit into a JSON blob (derived values
+    // like the computed font size are excluded — the widget recomputes those).
+    fun snapshotJson(): JSONObject = JSONObject().apply {
+        put("clock_type", clockType)
+        put("show_ring", showRing)
+        put("hand_stroke_width", handStrokeWidth.toDouble())
+        put("hand_stroke_color", handStrokeColor)
+        put("numeral_font_size", numeralFontSize.toDouble())
+        put("hand_length", handLength.toDouble())
+        put("numeral_rotation", numeralRotation)
+        put("pattern", currentPattern)
+        put("locale_tag", currentLocale)
+        put("background_color", bgColor)
+        put("text_color", textColor)
+        put("text_style", textStyle)
+        put("font_family", fontFamily)
+        put("shadow_radius", shadowRadius.toDouble())
+        put("shadow_dx", shadowDx.toDouble())
+        put("shadow_dy", shadowDy.toDouble())
+        put("shadow_color", shadowColor)
+        put("stroke_width", strokeWidth.toDouble())
+        put("stroke_color", strokeColor)
+        put("text_direction", textDirection)
+        put("padding", padding.toDouble())
+        put("letter_spacing", letterSpacing.toDouble())
+        put("line_height", lineHeight.toDouble())
+    }
+
+    // Load a preset blob back into the live editor state. Missing keys keep the
+    // current value, so older/partial exports apply cleanly.
+    fun applySnapshot(j: JSONObject) {
+        clockType = j.optString("clock_type", clockType)
+        showRing = j.optBoolean("show_ring", showRing)
+        handStrokeWidth = j.optDouble("hand_stroke_width", handStrokeWidth.toDouble()).toFloat()
+        handStrokeColor = j.optInt("hand_stroke_color", handStrokeColor)
+        numeralFontSize = j.optDouble("numeral_font_size", numeralFontSize.toDouble()).toFloat()
+        handLength = j.optDouble("hand_length", handLength.toDouble()).toFloat()
+        numeralRotation = j.optString("numeral_rotation", numeralRotation)
+        currentPattern = j.optString("pattern", currentPattern)
+        currentLocale = j.optString("locale_tag", currentLocale)
+        bgColor = j.optInt("background_color", bgColor)
+        textColor = j.optInt("text_color", textColor)
+        textStyle = j.optInt("text_style", textStyle)
+        fontFamily = j.optString("font_family", fontFamily)
+        shadowRadius = j.optDouble("shadow_radius", shadowRadius.toDouble()).toFloat()
+        shadowDx = j.optDouble("shadow_dx", shadowDx.toDouble()).toFloat()
+        shadowDy = j.optDouble("shadow_dy", shadowDy.toDouble()).toFloat()
+        shadowColor = j.optInt("shadow_color", shadowColor)
+        strokeWidth = j.optDouble("stroke_width", strokeWidth.toDouble()).toFloat()
+        strokeColor = j.optInt("stroke_color", strokeColor)
+        textDirection = j.optString("text_direction", textDirection)
+        padding = j.optDouble("padding", padding.toDouble()).toFloat()
+        letterSpacing = j.optDouble("letter_spacing", letterSpacing.toDouble()).toFloat()
+        lineHeight = j.optDouble("line_height", lineHeight.toDouble()).toFloat()
+        // Keep the locale/skeleton/pattern text fields in sync with the load
+        localeText = currentLocale
+        patternText = escape(currentPattern)
+        skeletonText = DateTimePatternGenerator
+            .getInstance(ULocale.forLanguageTag(currentLocale))
+            .getSkeleton(currentPattern)
+    }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val ok = writePresets(context, uri, store)
+            Toast.makeText(
+                context,
+                if (ok) R.string.config_preset_exported else R.string.config_preset_export_failed,
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val count = readPresets(context, uri, store)
+            val msg = if (count < 0) context.getString(R.string.config_preset_import_failed)
+                      else context.getString(R.string.config_preset_imported, count)
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // ── Dialog visibility ────────────────────────────────────────────────────
     var activeDialog by remember { mutableStateOf<ActiveDialog>(ActiveDialog.None) }
@@ -347,6 +441,40 @@ private fun ConfigScreen(widgetId: Int) {
                 style = MaterialTheme.typography.titleLarge
             )
             Spacer(Modifier.height(12.dp))
+
+            // ── Presets ──────────────────────────────────────────────────────
+            Text(
+                stringResource(R.string.config_presets_label),
+                style = MaterialTheme.typography.labelLarge
+            )
+            @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+            androidx.compose.foundation.layout.FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(onClick = { activeDialog = ActiveDialog.SavePreset }) {
+                    Text(stringResource(R.string.config_preset_save))
+                }
+                TextButton(onClick = { activeDialog = ActiveDialog.LoadPreset }) {
+                    Text(stringResource(R.string.config_preset_load))
+                }
+                TextButton(onClick = {
+                    importLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                }) {
+                    Text(stringResource(R.string.config_preset_import))
+                }
+                TextButton(onClick = {
+                    if (store.names().isEmpty()) {
+                        Toast.makeText(
+                            context, R.string.config_preset_none_to_export, Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        exportLauncher.launch("clock-widget-presets.json")
+                    }
+                }) {
+                    Text(stringResource(R.string.config_preset_export))
+                }
+            }
+            Spacer(Modifier.height(16.dp))
 
             // ── Clock type ───────────────────────────────────────────────────
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -694,6 +822,29 @@ private fun ConfigScreen(widgetId: Int) {
             message = dialog.message,
             onDismiss = dismiss
         )
+
+        ActiveDialog.SavePreset -> SavePresetDialog(
+            existingNames = store.names(),
+            onSave = { name ->
+                store.save(name, snapshotJson())
+                dismiss()
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.config_preset_saved, name),
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismiss = dismiss
+        )
+
+        ActiveDialog.LoadPreset -> LoadPresetDialog(
+            store = store,
+            onApply = { name ->
+                store.load(name)?.let { applySnapshot(it) }
+                dismiss()
+            },
+            onDismiss = dismiss
+        )
     }
 }
 
@@ -717,6 +868,8 @@ private sealed interface ActiveDialog {
     data object Region : ActiveDialog
     data object NumberSystem : ActiveDialog
     data object CalendarSystem : ActiveDialog
+    data object SavePreset : ActiveDialog
+    data object LoadPreset : ActiveDialog
     data class Error(val message: String) : ActiveDialog
 }
 
@@ -2096,6 +2249,110 @@ private fun GoogleFontPickerContent(
     }
 }
 
+// ── Preset dialogs ───────────────────────────────────────────────────────────
+
+@Composable
+private fun SavePresetDialog(
+    existingNames: List<String>,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    val trimmed = name.trim()
+    val overwrite = trimmed in existingNames
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
+            Column(modifier = Modifier.padding(24.dp)) {
+                Text(
+                    stringResource(R.string.config_preset_save_title),
+                    style = MaterialTheme.typography.headlineSmall
+                )
+                Spacer(Modifier.height(16.dp))
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(stringResource(R.string.config_preset_name_label)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (overwrite) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(R.string.config_preset_overwrite_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+                    TextButton(
+                        onClick = { if (trimmed.isNotEmpty()) onSave(trimmed) },
+                        enabled = trimmed.isNotEmpty()
+                    ) { Text(stringResource(R.string.save)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LoadPresetDialog(
+    store: PresetStore,
+    onApply: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var names by remember { mutableStateOf(store.names()) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = MaterialTheme.shapes.extraLarge, tonalElevation = 6.dp) {
+            Column(modifier = Modifier.padding(vertical = 16.dp)) {
+                Text(
+                    stringResource(R.string.config_preset_load_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                )
+                if (names.isEmpty()) {
+                    Text(
+                        stringResource(R.string.config_preset_empty),
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                        items(names, key = { it }) { name ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onApply(name) }
+                                    .padding(start = 24.dp, end = 8.dp, top = 4.dp, bottom = 4.dp)
+                            ) {
+                                Text(name, modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    store.delete(name)
+                                    names = store.names()
+                                }) { Text(stringResource(R.string.delete)) }
+                            }
+                        }
+                    }
+                }
+                Row(
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+                }
+            }
+        }
+    }
+}
+
 // ── Error dialog ─────────────────────────────────────────────────────────────
 
 @Composable
@@ -2117,3 +2374,24 @@ private fun colorToHex(color: Int) = String.format(
     "#%02X%02X%02X%02X",
     Color.alpha(color), Color.red(color), Color.green(color), Color.blue(color)
 )
+
+/** Writes the whole preset library to [uri] as pretty JSON. Returns success. */
+private fun writePresets(context: Context, uri: Uri, store: PresetStore): Boolean =
+    try {
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(store.exportAll().toString(2).toByteArray())
+        } != null
+    } catch (_: Exception) {
+        false
+    }
+
+/** Merges presets from [uri] into the store. Returns the count, or -1 on failure. */
+private fun readPresets(context: Context, uri: Uri, store: PresetStore): Int =
+    try {
+        val text = context.contentResolver.openInputStream(uri)?.use {
+            it.readBytes().decodeToString()
+        } ?: return -1
+        store.importAll(JSONObject(text))
+    } catch (_: Exception) {
+        -1
+    }
