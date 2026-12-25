@@ -1,63 +1,119 @@
 package dev.iwsfutcmd.clockwidget
 
 import android.content.Context
+import android.util.JsonReader
+import android.util.JsonToken
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 
-/**
- * Named clock-setting presets, stored in their own SharedPreferences file
- * (one entry per preset, name -> settings JSON).
- *
- * Unlike per-widget prefs ([ClockPrefs]) this file is NOT keyed to a widget id,
- * so presets survive removing and re-adding a widget. It is also covered by
- * Android Auto Backup (android:allowBackup="true"), so on a reinstall the
- * library is restored with the app and can be re-applied to a fresh widget.
- * Export/import to a user-chosen file is the fallback when no backup is present.
- */
+/** Widget-independent v1 library. A file is fully staged before any edits are made. */
 class PresetStore(context: Context) {
-
-    private val prefs =
-        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "clock_widget_presets", Context.MODE_PRIVATE
+    )
 
     fun names(): List<String> = prefs.all.keys.sorted()
 
-    fun save(name: String, settings: JSONObject) =
-        prefs.edit().putString(name, settings.toString()).apply()
+    fun save(name: String, settings: ClockSettings) =
+        prefs.edit().putString(name, JSONObject(settings.fields()).toString()).apply()
 
-    fun load(name: String): JSONObject? =
-        prefs.getString(name, null)?.let { runCatching { JSONObject(it) }.getOrNull() }
+    fun load(name: String, base: ClockSettings): ClockSettings {
+        val json = JSONObject(requireNotNull(prefs.getString(name, null)))
+        return base.withFields(json.keys().asSequence().associateWith { json.get(it) }).checkedFormat()
+    }
 
     fun delete(name: String) = prefs.edit().remove(name).apply()
 
-    /** Wraps the whole library in a self-describing envelope for file export. */
     fun exportAll(): JSONObject {
-        val presets = JSONObject()
-        for (name in names()) load(name)?.let { presets.put(name, it) }
-        return JSONObject()
-            .put("type", EXPORT_TYPE)
-            .put("version", 1)
-            .put("presets", presets)
+        val library = JSONObject()
+        for ((name, value) in prefs.all) library.put(name, JSONObject(value as String))
+        return JSONObject().put("type", EXPORT_TYPE).put("version", 1).put("presets", library)
     }
 
-    /**
-     * Merges presets from an exported envelope, overwriting entries with the
-     * same name. Returns the number of presets imported, or -1 if the file was
-     * not a recognized export.
-     */
-    fun importAll(root: JSONObject): Int {
-        val presets = root.optJSONObject("presets") ?: return -1
+    fun importAll(batch: PresetBatch, overwrite: Boolean): Boolean {
+        if (!overwrite && batch.entries.keys.any(prefs::contains)) return false
         val editor = prefs.edit()
-        var count = 0
-        for (name in presets.keys()) {
-            val obj = presets.optJSONObject(name) ?: continue
-            editor.putString(name, obj.toString())
-            count++
-        }
+        for ((name, value) in batch.entries) editor.putString(name, value)
         editor.apply()
-        return count
+        return true
     }
 
     companion object {
-        private const val FILE = "clock_widget_presets"
         const val EXPORT_TYPE = "dev.iwsfutcmd.clockwidget.presets"
+    }
+}
+
+class PresetBatch private constructor(val entries: Map<String, String>) {
+    companion object {
+        const val MAX_BYTES = 2 * 1024 * 1024
+
+        fun read(input: InputStream, base: ClockSettings): PresetBatch {
+            val text = readBounded(input)
+            // Accept only three object levels and scalar settings. Avoid recursive
+            // parsing of arbitrary documents selected through the file picker.
+            val root = JsonReader(text.reader()).use { reader ->
+                val result = readObject(reader, 0)
+                require(reader.peek() == JsonToken.END_DOCUMENT)
+                result
+            }
+            return validate(root, base) { it.checkedFormat() }
+        }
+
+        internal fun readBounded(input: InputStream): String {
+            val bytes = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                require(bytes.size() + count <= MAX_BYTES)
+                bytes.write(buffer, 0, count)
+            }
+            return bytes.toByteArray().decodeToString(throwOnInvalidSequence = true)
+        }
+
+        private fun readObject(reader: JsonReader, depth: Int): JSONObject {
+            val result = JSONObject()
+            reader.beginObject()
+            while (reader.hasNext()) {
+                val key = reader.nextName()
+                require(!result.has(key))
+                when (val token = reader.peek()) {
+                    JsonToken.BEGIN_OBJECT -> {
+                        require(depth < 2)
+                        result.put(key, readObject(reader, depth + 1))
+                    }
+                    JsonToken.NUMBER -> result.put(key, reader.nextDouble())
+                    JsonToken.BOOLEAN -> result.put(key, reader.nextBoolean())
+                    JsonToken.STRING -> result.put(key, reader.nextString())
+                    else -> error("Unsupported preset value: $token")
+                }
+            }
+            reader.endObject()
+            return result
+        }
+
+        internal fun validate(
+            root: JSONObject,
+            base: ClockSettings,
+            checkFormat: (ClockSettings) -> Unit
+        ): PresetBatch {
+            require(root.get("type") == PresetStore.EXPORT_TYPE)
+            require((root.get("version") as? Number)?.toDouble() == 1.0)
+            val library = root.getJSONObject("presets")
+            require(library.length() > 0)
+            val known = base.fields().keys
+            val entries = mutableMapOf<String, String>()
+            for (name in library.keys()) {
+                require(name.isNotBlank() && name == name.trim())
+                val obj = library.getJSONObject(name)
+                val fields = obj.keys().asSequence().associateWith { obj.get(it) }
+                require(fields.isNotEmpty() && known.containsAll(fields.keys))
+                checkFormat(base.withFields(fields))
+                // Keep v1 partial presets partial, even when moved between widgets.
+                entries[name] = obj.toString()
+            }
+            return PresetBatch(entries)
+        }
     }
 }

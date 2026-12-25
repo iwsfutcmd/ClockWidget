@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+<TextClock xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/clock_text"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -7,6 +7,6 @@
     android:gravity="center"
     android:includeFontPadding="false"
     android:padding="10dp"
-    android:text="Clock"
+    android:text="@string/preview_clock"
     android:textColor="#CDD6F4"
     android:textSize="24sp" />

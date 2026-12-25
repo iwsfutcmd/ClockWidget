@@ -39,12 +39,11 @@ private const val TAG = "ComposeClockRenderer"
 
 object ComposeClockRenderer {
 
-    private const val DEBUG_BOUNDS = false
-
     // Cached so that async Google Font loads persist between widget update ticks.
     // A fresh resolver every render would discard completed downloads.
     private var cachedFontResolver: Resolver? = null
 
+    @Synchronized
     private fun getFontResolver(context: Context): Resolver =
         cachedFontResolver ?: run {
             val handler = CoroutineExceptionHandler { _, throwable ->
@@ -54,30 +53,12 @@ object ComposeClockRenderer {
                 .also { cachedFontResolver = it }
         }
 
-    // Try app package first (non-transitive R, resources merged at runtime),
-    // then the library's own package (namespaced resources mode).
-    private fun getCertResId(context: Context): Int =
-        context.resources.getIdentifier(
-            "com_google_android_gms_fonts_certs", "array", context.packageName
-        ).takeIf { it != 0 } ?: context.resources.getIdentifier(
-            "com_google_android_gms_fonts_certs", "array",
-            "androidx.compose.ui.text.googlefonts"
-        )
-
-    private var cachedProvider: GoogleFont.Provider? = null
-
-    private fun getProvider(context: Context): GoogleFont.Provider? {
-        cachedProvider?.let { return it }
-        val certResId = getCertResId(context)
-        if (certResId == 0) {
-            Log.e(TAG, "com_google_android_gms_fonts_certs not found — Google Fonts unavailable")
-            return null
-        }
-        return GoogleFont.Provider(
+    private val provider by lazy {
+        GoogleFont.Provider(
             providerAuthority = "com.google.android.gms.fonts",
             providerPackage = "com.google.android.gms",
-            certificates = certResId
-        ).also { cachedProvider = it }
+            certificates = R.array.com_google_android_gms_fonts_certs
+        )
     }
 
     private val systemFamilies = mapOf(
@@ -87,9 +68,8 @@ object ComposeClockRenderer {
         "cursive"    to FontFamily.Cursive
     )
 
-    private fun fontFamilyFor(context: Context, name: String): FontFamily {
+    private fun fontFamilyFor(name: String): FontFamily {
         systemFamilies[name]?.let { return it }
-        val provider = getProvider(context) ?: return FontFamily.Default
         return FontFamily(GoogleFontResource(GoogleFont(name), provider))
     }
 
@@ -118,17 +98,15 @@ object ComposeClockRenderer {
         return lo
     }
 
-    private const val DEFAULT_PADDING_FRACTION = 0f
-
     private fun buildBaseStyle(
-        context: Context, fontFamily: String, textStyle: Int, textColor: Int, shadow: Shadow?,
+        fontFamily: String, textStyle: Int, textColor: Int, shadow: Shadow?,
         letterSpacing: Float = 0f, lineHeight: Float = 0f
     ): TextStyle {
         val isBold   = textStyle and android.graphics.Typeface.BOLD   != 0
         val isItalic = textStyle and android.graphics.Typeface.ITALIC != 0
         return TextStyle(
             color        = Color(textColor),
-            fontFamily   = fontFamilyFor(context, fontFamily),
+            fontFamily   = fontFamilyFor(fontFamily),
             fontWeight   = if (isBold) FontWeight.Bold else FontWeight.Normal,
             fontStyle    = if (isItalic) FontStyle.Italic else FontStyle.Normal,
             textAlign    = TextAlign.Center,
@@ -150,7 +128,7 @@ object ComposeClockRenderer {
         val isItalic = textStyle and android.graphics.Typeface.ITALIC != 0
         return try {
             getFontResolver(context).resolve(
-                fontFamilyFor(context, fontFamily),
+                fontFamilyFor(fontFamily),
                 if (isBold) FontWeight.Bold else FontWeight.Normal,
                 if (isItalic) FontStyle.Italic else FontStyle.Normal
             ).value as android.graphics.Typeface
@@ -172,11 +150,11 @@ object ComposeClockRenderer {
     }
 
     private fun buildFillPaint(
-        fontFamily: String, textStyle: Int, textColor: Int, textSizePx: Float,
+        context: Context, fontFamily: String, textStyle: Int, textColor: Int, textSizePx: Float,
         shadowRadius: Float, shadowDx: Float, shadowDy: Float, shadowColor: Int, density: Float
     ): TextPaint = TextPaint(NativePaint.ANTI_ALIAS_FLAG).apply {
         this.textSize = textSizePx
-        this.typeface = buildNativeTypeface(fontFamily, textStyle)
+        this.typeface = resolveTypeface(context, fontFamily, textStyle)
         this.color = textColor
         if (shadowRadius > 0f) {
             setShadowLayer(shadowRadius * density, shadowDx * density, shadowDy * density, shadowColor)
@@ -210,12 +188,12 @@ object ComposeClockRenderer {
     private fun findContentBounds(bitmap: Bitmap): android.graphics.Rect {
         val w = bitmap.width
         val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val pixels = IntArray(w)
         var top = h; var bottom = 0; var left = w; var right = 0
         for (y in 0 until h) {
+            bitmap.getPixels(pixels, 0, w, 0, y, w, 1)
             for (x in 0 until w) {
-                if (pixels[y * w + x].ushr(24) != 0) {
+                if (pixels[x].ushr(24) != 0) {
                     if (y < top) top = y
                     if (y > bottom) bottom = y
                     if (x < left) left = x
@@ -227,163 +205,68 @@ object ComposeClockRenderer {
         else android.graphics.Rect(left, top, right + 1, bottom + 1)
     }
 
-    fun computeOptimalFontSize(
-        context: Context, text: String, width: Int, height: Int,
-        fontFamily: String, textStyle: Int,
-        strokeWidth: Float = 0f,
-        paddingFraction: Float = DEFAULT_PADDING_FRACTION
-    ): Float {
+    private data class SizeKey(
+        val width: Int, val height: Int, val text: String, val settings: ClockSettings,
+        val typeface: android.graphics.Typeface, val density: Float, val fontScale: Float
+    )
+
+    private val sizes = android.util.LruCache<SizeKey, Float>(64)
+
+    // Render once with a small guard band for overhangs. Fit the actual painted
+    // pixels (including shadows) into the same padded rectangle in both UIs.
+    fun renderToBitmap(
+        context: Context, text: String, width: Int, height: Int, settings: ClockSettings
+    ): Bitmap = with(settings) {
         val dm = context.resources.displayMetrics
-        val density = Density(context)
-        val textMeasurer = TextMeasurer(getFontResolver(context), density, LayoutDirection.Ltr)
-        val strokePx = strokeWidth * dm.density
-        val padX = width * paddingFraction
-        val padY = height * paddingFraction
-        val availableWidth = (width - strokePx - padX * 2).coerceAtLeast(1f)
-        val availableHeight = (height - strokePx - padY * 2).coerceAtLeast(1f)
-        val baseStyle = buildBaseStyle(context, fontFamily, textStyle, 0, null)
-        return findOptimalFontSize(textMeasurer, text, baseStyle, availableWidth, availableHeight)
+        val key = SizeKey(width, height, text, settings,
+            resolveTypeface(context, fontFamily, textStyle), dm.density, context.resources.configuration.fontScale)
+        val guard = (maxOf(strokeWidth, shadowRadius * 2 + maxOf(
+            kotlin.math.abs(shadowDx), kotlin.math.abs(shadowDy)
+        )) * dm.density).toInt().coerceIn(8, 192)
+        val temp = Bitmap.createBitmap(width + 2 * guard, height + 2 * guard, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = AndroidCanvas(temp)
+            canvas.translate(guard.toFloat(), guard.toFloat())
+            val fontSize = draw(context, canvas, text, width, height, settings, sizes.get(key))
+            sizes.put(key, fontSize)
+            val bounds = findContentBounds(temp)
+            val scale = minOf(width.toFloat() / bounds.width(), height.toFloat() / bounds.height()) *
+                (1f - 2f * padding)
+            val dx = bounds.width() * scale / 2f
+            val dy = bounds.height() * scale / 2f
+            val target = android.graphics.RectF(
+                width / 2f - dx, height / 2f - dy, width / 2f + dx, height / 2f + dy
+            )
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            AndroidCanvas(bitmap).apply {
+                drawColor(backgroundColor)
+                drawBitmap(temp, bounds, target, NativePaint(NativePaint.FILTER_BITMAP_FLAG))
+            }
+            bitmap
+        } finally {
+            temp.recycle()
+        }
     }
 
-    /**
-     * Computes a font size (in sp) whose actual ink bounds fill the available area.
-     * Call this once (e.g. when config closes) and save the result.
-     */
-    fun computeAdjustedFontSize(
-        context: Context, text: String, width: Int, height: Int,
-        fontFamily: String, textStyle: Int,
-        strokeWidth: Float = 0f, textDirection: String = "ltr",
-        paddingFraction: Float = DEFAULT_PADDING_FRACTION,
-        letterSpacing: Float = 0f, lineHeight: Float = 0f
-    ): Float {
+    private fun draw(
+        context: Context, canvas: AndroidCanvas, text: String, width: Int, height: Int,
+        settings: ClockSettings, fontSize: Float?
+    ): Float = with(settings) {
         val dmDensity = context.resources.displayMetrics.density
         val strokePx = strokeWidth * dmDensity
-        val padX = width * paddingFraction
-        val padY = height * paddingFraction
-        val availW = (width - strokePx - padX * 2).coerceAtLeast(1f)
-        val availH = (height - strokePx - padY * 2).coerceAtLeast(1f)
-
-        // Render at layout-metrics size on oversized bitmap to get initial font size and ink bounds
-        val bigInitW = width * 3
-        val bigInitH = height * 3
-        val (initialBitmap, initialFontSize) = renderToTempBitmap(
-            context, text, width, height, 0xFFFFFFFF.toInt(), fontFamily, textStyle,
-            0f, 0f, 0f, 0,
-            strokeWidth, 0xFFFFFFFF.toInt(), 0f, textDirection, paddingFraction,
-            bitmapWidth = bigInitW, bitmapHeight = bigInitH,
-            letterSpacing = letterSpacing, lineHeight = lineHeight
-        )
-        val initialBounds = findContentBounds(initialBitmap)
-        initialBitmap.recycle()
-
-        // Scale so ink fills available area
-        val scale = if (initialBounds.width() > 0 && initialBounds.height() > 0) {
-            minOf(availW / initialBounds.width().toFloat(), availH / initialBounds.height().toFloat())
-        } else 1f
-
-        return initialFontSize * scale
-    }
-
-    fun renderToBitmap(
-        context: Context, text: String, width: Int, height: Int,
-        bgColor: Int, textColor: Int,
-        fontFamily: String, textStyle: Int,
-        shadowRadius: Float = 0f, shadowDx: Float = 0f,
-        shadowDy: Float = 0f, shadowColor: Int = 0,
-        strokeWidth: Float = 0f, strokeColor: Int = 0,
-        fontSize: Float = 0f,
-        textDirection: String = "ltr",
-        paddingFraction: Float = DEFAULT_PADDING_FRACTION,
-        letterSpacing: Float = 0f, lineHeight: Float = 0f
-    ): Bitmap {
-        val bigW = width * 3
-        val bigH = height * 3
-
-        // Render (no shadow) on oversized bitmap for centering bounds
-        val (measureBitmap, _) = renderToTempBitmap(
-            context, text, width, height, textColor, fontFamily, textStyle,
-            0f, 0f, 0f, 0,
-            strokeWidth, strokeColor, fontSize, textDirection, 0f,
-            bitmapWidth = bigW, bitmapHeight = bigH,
-            letterSpacing = letterSpacing, lineHeight = lineHeight
-        )
-        val bounds = findContentBounds(measureBitmap)
-        measureBitmap.recycle()
-
-        // Render (with shadow) on oversized bitmap for actual content
-        val (tempBitmap, _) = renderToTempBitmap(
-            context, text, width, height, textColor, fontFamily, textStyle,
-            shadowRadius, shadowDx, shadowDy, shadowColor,
-            strokeWidth, strokeColor, fontSize, textDirection, 0f,
-            bitmapWidth = bigW, bitmapHeight = bigH,
-            letterSpacing = letterSpacing, lineHeight = lineHeight
-        )
-
-        // Compose final bitmap — center ink bounds in widget
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = AndroidCanvas(bitmap)
-        canvas.drawColor(bgColor)
-
-        val offsetX = (width - bounds.width()) / 2f - bounds.left
-        val offsetY = (height - bounds.height()) / 2f - bounds.top
-        canvas.drawBitmap(tempBitmap, offsetX, offsetY, null)
-        tempBitmap.recycle()
-
-        // Debug: draw bright green rect at the centered text bounds
-        if (DEBUG_BOUNDS) {
-            val debugPaint = NativePaint().apply {
-                color = android.graphics.Color.GREEN
-                style = NativePaint.Style.STROKE
-                this.strokeWidth = 3f
-            }
-            val cx = (width - bounds.width()) / 2f
-            val cy = (height - bounds.height()) / 2f
-            canvas.drawRect(cx, cy, cx + bounds.width(), cy + bounds.height(), debugPaint)
-        }
-
-        return bitmap
-    }
-
-    /** Returns (bitmap, fontSizeUsed) */
-    private fun renderToTempBitmap(
-        context: Context, text: String, width: Int, height: Int,
-        textColor: Int, fontFamily: String, textStyle: Int,
-        shadowRadius: Float, shadowDx: Float, shadowDy: Float, shadowColor: Int,
-        strokeWidth: Float, strokeColor: Int,
-        fontSize: Float, textDirection: String,
-        paddingFraction: Float,
-        bitmapWidth: Int = width, bitmapHeight: Int = height,
-        letterSpacing: Float = 0f, lineHeight: Float = 0f
-    ): Pair<Bitmap, Float> {
-        val dm = context.resources.displayMetrics
-        val dmDensity = dm.density
-        val strokePx = strokeWidth * dmDensity
-        val padX = width * paddingFraction
-        val padY = height * paddingFraction
-        val availW = (width - strokePx - padX * 2).coerceAtLeast(1f)
-        val availH = (height - strokePx - padY * 2).coerceAtLeast(1f)
-
+        val availW = (width - strokePx).coerceAtLeast(1f)
+        val availH = (height - strokePx).coerceAtLeast(1f)
         val isVertical = textDirection == "vertical" && isVerticalTextSupported()
-
-        val tempBitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight, Bitmap.Config.ARGB_8888)
-        val canvas = AndroidCanvas(tempBitmap)
 
         if (isVertical) {
             // Native TextPaint + VerticalTextLayout (API 36+)
             val fillPaint = buildFillPaint(
-                fontFamily, textStyle, textColor, 1f,
+                context, fontFamily, textStyle, textColor, 1f,
                 shadowRadius, shadowDx, shadowDy, shadowColor, dmDensity
             )
             if (letterSpacing != 0f) fillPaint.letterSpacing = letterSpacing
-            val optimalSize = if (fontSize > 0f) fontSize
-                else findOptimalFontSizeVertical(text, fillPaint, availW, availH)
+            val optimalSize = fontSize ?: findOptimalFontSizeVertical(text, fillPaint, availW, availH)
             fillPaint.textSize = optimalSize
-            if (shadowRadius > 0f) {
-                fillPaint.setShadowLayer(
-                    shadowRadius * dmDensity, shadowDx * dmDensity,
-                    shadowDy * dmDensity, shadowColor
-                )
-            }
 
             val fillLayout = androidx.text.vertical.VerticalTextLayout(
                 text = text, paint = fillPaint, height = Float.MAX_VALUE
@@ -405,7 +288,7 @@ object ComposeClockRenderer {
             }
             fillLayout.draw(canvas, drawX, drawY)
 
-            return tempBitmap to optimalSize
+            optimalSize
         } else {
             // Compose TextMeasurer + CanvasDrawScope
             val density = Density(context)
@@ -418,15 +301,14 @@ object ComposeClockRenderer {
                 blurRadius = shadowRadius * dmDensity
             ) else null
 
-            val baseStyle = buildBaseStyle(context, fontFamily, textStyle, textColor, shadow,
+            val baseStyle = buildBaseStyle(fontFamily, textStyle, textColor, shadow,
                 letterSpacing = letterSpacing, lineHeight = lineHeight)
-            val spSize = if (fontSize > 0f) fontSize
-                else findOptimalFontSize(textMeasurer, text, baseStyle, availW, availH)
+            val spSize = fontSize ?: findOptimalFontSize(textMeasurer, text, baseStyle, availW, availH)
             val sizedStyle = baseStyle.copy(fontSize = spSize.sp)
 
             CanvasDrawScope().draw(
                 density, layoutDir, Canvas(canvas),
-                Size(bitmapWidth.toFloat(), bitmapHeight.toFloat())
+                Size(width.toFloat(), height.toFloat())
             ) {
                 if (strokeWidth > 0f) {
                     val strokeLayout = textMeasurer.measure(
@@ -449,7 +331,7 @@ object ComposeClockRenderer {
                 drawText(fillLayout, color = Color(textColor), drawStyle = Fill, topLeft = fillOffset)
             }
 
-            return tempBitmap to spSize
+            spSize
         }
     }
 }

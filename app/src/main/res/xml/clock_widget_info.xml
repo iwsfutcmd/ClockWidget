@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    updatePeriodMillis="0": we use AlarmManager instead.
+    updatePeriodMillis="0": the foreground service schedules visible clock changes.
     targetCellWidth/Height: Android 12+ grid sizing.
     minWidth/minHeight: fallback for older launchers.
     widgetFeatures="reconfigurable": lets user re-open config after adding.
@@ -19,5 +19,6 @@
     android:resizeMode="horizontal|vertical"
     android:widgetCategory="home_screen"
     android:widgetFeatures="reconfigurable"
+    android:initialLayout="@layout/widget_clock"
     android:previewLayout="@layout/widget_clock"
     android:description="@string/widget_description"/>

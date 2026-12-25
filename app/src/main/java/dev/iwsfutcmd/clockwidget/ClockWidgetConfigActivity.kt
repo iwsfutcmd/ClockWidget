@@ -8,16 +8,18 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.glance.appwidget.GlanceAppWidgetManager
 import kotlinx.coroutines.launch
-import android.graphics.Bitmap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.runtime.produceState
 import android.graphics.Color
 import androidx.core.graphics.toColorInt
 import android.graphics.Typeface
 import android.icu.text.DateTimePatternGenerator
 import android.icu.text.LocaleDisplayNames
 import android.icu.text.NumberingSystem
-import android.icu.text.SimpleDateFormat
 import android.icu.util.Calendar
 import android.icu.util.ULocale
 import android.os.Build
@@ -72,7 +74,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,6 +85,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -93,7 +95,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import kotlinx.coroutines.delay
 import org.json.JSONObject
-import java.util.Date
 
 class ClockWidgetConfigActivity : ComponentActivity() {
 
@@ -142,109 +143,72 @@ private fun ConfigScreen(widgetId: Int) {
     val context = LocalContext.current
     val prefs = remember { ClockPrefs(context, widgetId) }
 
-    // ── State ────────────────────────────────────────────────────────────────
-    var currentLocale by remember { mutableStateOf(prefs.localeTag) }
-    var currentPattern by remember { mutableStateOf(prefs.pattern) }
-    var localeText by remember { mutableStateOf(prefs.localeTag) }
-    var skeletonText by remember {
-        mutableStateOf(
-            DateTimePatternGenerator.getInstance(ULocale.forLanguageTag(prefs.localeTag))
-                .getSkeleton(prefs.pattern)
-        )
+    var settings by remember {
+        val saved = prefs.load()
+        mutableStateOf(runCatching { saved.checkedFormat() }.getOrElse {
+            saved.copy(pattern = ClockPrefs.defaultPattern(), localeTag = ClockPrefs.defaultLocaleTag())
+        })
     }
-    var patternText by remember { mutableStateOf(escape(prefs.pattern)) }
-    var bgColor by remember { mutableIntStateOf(prefs.backgroundColor) }
-    var textColor by remember { mutableIntStateOf(prefs.textColor) }
-    var textStyle by remember { mutableIntStateOf(prefs.textStyle) }
-    var fontFamily by remember { mutableStateOf(prefs.fontFamily) }
-    var shadowRadius by remember { mutableFloatStateOf(prefs.shadowRadius) }
-    var shadowDx by remember { mutableFloatStateOf(prefs.shadowDx) }
-    var shadowDy by remember { mutableFloatStateOf(prefs.shadowDy) }
-    var shadowColor by remember { mutableIntStateOf(prefs.shadowColor) }
-    var strokeWidth by remember { mutableFloatStateOf(prefs.strokeWidth) }
-    var strokeColor by remember { mutableIntStateOf(prefs.strokeColor) }
-    var textDirection by remember { mutableStateOf(prefs.textDirection) }
-    var padding by remember { mutableFloatStateOf(prefs.padding) }
-    var letterSpacing by remember { mutableFloatStateOf(prefs.letterSpacing) }
-    var lineHeight by remember { mutableFloatStateOf(prefs.lineHeight) }
-    var clockType by remember { mutableStateOf(prefs.clockType) }
-    var showRing by remember { mutableStateOf(prefs.showRing) }
-    var handStrokeWidth by remember { mutableFloatStateOf(prefs.handStrokeWidth) }
-    var handStrokeColor by remember { mutableIntStateOf(prefs.handStrokeColor) }
-    var numeralFontSize by remember { mutableFloatStateOf(prefs.numeralFontSize) }
-    var handLength by remember { mutableFloatStateOf(prefs.handLength) }
-    var numeralRotation by remember { mutableStateOf(prefs.numeralRotation) }
-
-    // ── Presets ────────────────────────────────────────────────────────────────
+    // Dialog previews never reach persistence until the user confirms them.
+    var draft by remember { mutableStateOf<ClockSettings?>(null) }
+    var localeText by remember { mutableStateOf(settings.localeTag) }
+    var patternText by remember { mutableStateOf(escape(settings.pattern)) }
+    var skeletonText by remember { mutableStateOf(settings.skeleton()) }
+    var activeDialog by remember { mutableStateOf<ActiveDialog>(ActiveDialog.None) }
     val store = remember { PresetStore(context) }
+    val scope = rememberCoroutineScope()
+    var conflict by remember { mutableStateOf<PresetBatch?>(null) }
 
-    // Capture every setting the user can edit into a JSON blob (derived values
-    // like the computed font size are excluded — the widget recomputes those).
-    fun snapshotJson(): JSONObject = JSONObject().apply {
-        put("clock_type", clockType)
-        put("show_ring", showRing)
-        put("hand_stroke_width", handStrokeWidth.toDouble())
-        put("hand_stroke_color", handStrokeColor)
-        put("numeral_font_size", numeralFontSize.toDouble())
-        put("hand_length", handLength.toDouble())
-        put("numeral_rotation", numeralRotation)
-        put("pattern", currentPattern)
-        put("locale_tag", currentLocale)
-        put("background_color", bgColor)
-        put("text_color", textColor)
-        put("text_style", textStyle)
-        put("font_family", fontFamily)
-        put("shadow_radius", shadowRadius.toDouble())
-        put("shadow_dx", shadowDx.toDouble())
-        put("shadow_dy", shadowDy.toDouble())
-        put("shadow_color", shadowColor)
-        put("stroke_width", strokeWidth.toDouble())
-        put("stroke_color", strokeColor)
-        put("text_direction", textDirection)
-        put("padding", padding.toDouble())
-        put("letter_spacing", letterSpacing.toDouble())
-        put("line_height", lineHeight.toDouble())
+    fun applySettings(candidate: ClockSettings) {
+        try {
+            settings = candidate.checkedFormat()
+        } catch (e: Exception) {
+            activeDialog = ActiveDialog.Error(e.message ?: "Invalid locale or pattern")
+        }
+        localeText = settings.localeTag
+        patternText = escape(settings.pattern)
+        skeletonText = settings.skeleton()
     }
 
-    // Load a preset blob back into the live editor state. Missing keys keep the
-    // current value, so older/partial exports apply cleanly.
-    fun applySnapshot(j: JSONObject) {
-        clockType = j.optString("clock_type", clockType)
-        showRing = j.optBoolean("show_ring", showRing)
-        handStrokeWidth = j.optDouble("hand_stroke_width", handStrokeWidth.toDouble()).toFloat()
-        handStrokeColor = j.optInt("hand_stroke_color", handStrokeColor)
-        numeralFontSize = j.optDouble("numeral_font_size", numeralFontSize.toDouble()).toFloat()
-        handLength = j.optDouble("hand_length", handLength.toDouble()).toFloat()
-        numeralRotation = j.optString("numeral_rotation", numeralRotation)
-        currentPattern = j.optString("pattern", currentPattern)
-        currentLocale = j.optString("locale_tag", currentLocale)
-        bgColor = j.optInt("background_color", bgColor)
-        textColor = j.optInt("text_color", textColor)
-        textStyle = j.optInt("text_style", textStyle)
-        fontFamily = j.optString("font_family", fontFamily)
-        shadowRadius = j.optDouble("shadow_radius", shadowRadius.toDouble()).toFloat()
-        shadowDx = j.optDouble("shadow_dx", shadowDx.toDouble()).toFloat()
-        shadowDy = j.optDouble("shadow_dy", shadowDy.toDouble()).toFloat()
-        shadowColor = j.optInt("shadow_color", shadowColor)
-        strokeWidth = j.optDouble("stroke_width", strokeWidth.toDouble()).toFloat()
-        strokeColor = j.optInt("stroke_color", strokeColor)
-        textDirection = j.optString("text_direction", textDirection)
-        padding = j.optDouble("padding", padding.toDouble()).toFloat()
-        letterSpacing = j.optDouble("letter_spacing", letterSpacing.toDouble()).toFloat()
-        lineHeight = j.optDouble("line_height", lineHeight.toDouble()).toFloat()
-        // Keep the locale/skeleton/pattern text fields in sync with the load
-        localeText = currentLocale
-        patternText = escape(currentPattern)
-        skeletonText = DateTimePatternGenerator
-            .getInstance(ULocale.forLanguageTag(currentLocale))
-            .getSkeleton(currentPattern)
+    // Back and toolbar taps can leave a text field focused.
+    fun commitTextFields() {
+        val tag = localeText.trim().ifBlank { ClockPrefs.defaultLocaleTag() }
+        val pattern = unescape(patternText)
+        if (tag != settings.localeTag || pattern != settings.pattern) {
+            applySettings(settings.copy(localeTag = tag, pattern = pattern))
+        }
+    }
+
+    fun merge(batch: PresetBatch, overwrite: Boolean) {
+        if (!store.importAll(batch, overwrite)) {
+            conflict = batch
+            return
+        }
+        val count = batch.entries.size
+        val msg = context.resources.getQuantityString(R.plurals.presets_imported, count, count)
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        conflict = null
+    }
+
+    conflict?.let { batch ->
+        val collisions = batch.entries.keys.intersect(store.names().toSet())
+        AlertDialog(
+            onDismissRequest = { conflict = null },
+            title = { Text("Replace saved presets?") },
+            text = {
+                Text("Importing will replace ${collisions.size} matching presets, including " +
+                    collisions.take(3).joinToString { it.take(40) } + ".")
+            },
+            confirmButton = { TextButton(onClick = { merge(batch, true) }) { Text("Replace") } },
+            dismissButton = { TextButton(onClick = { conflict = null }) { Text(stringResource(R.string.cancel)) } }
+        )
     }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
-        if (uri != null) {
-            val ok = writePresets(context, uri, store)
+        if (uri != null) scope.launch {
+            val ok = withContext(Dispatchers.IO) { writePresets(context, uri, store) }
             Toast.makeText(
                 context,
                 if (ok) R.string.config_preset_exported else R.string.config_preset_export_failed,
@@ -255,128 +219,22 @@ private fun ConfigScreen(widgetId: Int) {
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) {
-            val count = readPresets(context, uri, store)
-            val msg = if (count < 0) context.getString(R.string.config_preset_import_failed)
-                      else context.getString(R.string.config_preset_imported, count)
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        if (uri != null) scope.launch {
+            val base = settings
+            val batch = withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { PresetBatch.read(it, base) }
+                } catch (_: Exception) { null }
+            }
+            if (batch == null) {
+                Toast.makeText(context, R.string.config_preset_import_failed, Toast.LENGTH_LONG).show()
+            } else merge(batch, false)
         }
     }
 
-    // ── Dialog visibility ────────────────────────────────────────────────────
-    var activeDialog by remember { mutableStateOf<ActiveDialog>(ActiveDialog.None) }
-
-    // ── Preview bitmap ───────────────────────────────────────────────────────
-    var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    var previewWidth by remember { mutableIntStateOf(0) }
-    var previewHeight by remember { mutableIntStateOf(0) }
-    var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-
-    // Live tick
-    LaunchedEffect(Unit) {
-        while (true) {
-            tick = System.currentTimeMillis()
-            delay(1_000L)
-        }
-    }
-
-    // Render bitmap whenever anything changes
-    LaunchedEffect(
-        tick, previewWidth, previewHeight,
-        currentPattern, currentLocale, bgColor, textColor,
-        textStyle, fontFamily, shadowRadius, shadowDx, shadowDy, shadowColor,
-        strokeWidth, strokeColor, textDirection, padding, letterSpacing, lineHeight,
-        clockType, showRing, handStrokeWidth, handStrokeColor, numeralFontSize,
-        handLength, numeralRotation
-    ) {
-        if (previewWidth <= 0 || previewHeight <= 0) return@LaunchedEffect
-        bitmap = if (clockType == "analog") {
-            AnalogClockRenderer.renderToBitmap(
-                context, java.time.LocalTime.now(), previewWidth, previewHeight,
-                bgColor, textColor, currentLocale, fontFamily, textStyle,
-                shadowRadius, shadowDx, shadowDy, shadowColor,
-                strokeWidth, strokeColor,
-                handStrokeWidth, handStrokeColor,
-                numeralFontSize = numeralFontSize,
-                showRing = showRing,
-                textDirection = textDirection,
-                handLength = handLength,
-                numeralRotation = numeralRotation
-            )
-        } else {
-            val text = try {
-                SimpleDateFormat(currentPattern, ULocale.forLanguageTag(currentLocale)).format(Date())
-            } catch (_: Exception) { "\u2014" }
-            ComposeClockRenderer.renderToBitmap(
-                context, text, previewWidth, previewHeight,
-                bgColor, textColor, fontFamily, textStyle,
-                shadowRadius, shadowDx, shadowDy, shadowColor,
-                strokeWidth, strokeColor,
-                textDirection = textDirection,
-                paddingFraction = padding,
-                letterSpacing = letterSpacing,
-                lineHeight = lineHeight
-            )
-        }
-    }
-
-    // ── Auto-save on pause ───────────────────────────────────────────────────
     LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
-        prefs.pattern = currentPattern
-        prefs.localeTag = currentLocale
-        prefs.backgroundColor = bgColor
-        prefs.textColor = textColor
-        prefs.textStyle = textStyle
-        prefs.fontFamily = fontFamily
-        prefs.shadowRadius = shadowRadius
-        prefs.shadowDx = shadowDx
-        prefs.shadowDy = shadowDy
-        prefs.shadowColor = shadowColor
-        prefs.strokeWidth = strokeWidth
-        prefs.strokeColor = strokeColor
-        prefs.textDirection = textDirection
-        prefs.padding = padding
-        prefs.letterSpacing = letterSpacing
-        prefs.lineHeight = lineHeight
-        prefs.clockType = clockType
-        prefs.showRing = showRing
-        prefs.handStrokeWidth = handStrokeWidth
-        prefs.handStrokeColor = handStrokeColor
-        prefs.numeralFontSize = numeralFontSize
-        prefs.handLength = handLength
-        prefs.numeralRotation = numeralRotation
-
-        // Compute optimal font size using actual widget dimensions
-        val mgr = AppWidgetManager.getInstance(context)
-        val opts = mgr.getAppWidgetOptions(widgetId)
-        val dm = context.resources.displayMetrics
-        val isLandscape = context.resources.configuration.orientation ==
-                android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val wDp = opts.getInt(
-            if (isLandscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH
-            else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 200
-        )
-        val hDp = opts.getInt(
-            if (isLandscape) AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT
-            else AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 100
-        )
-        val wPx = (wDp * dm.density).toInt().coerceAtLeast(1)
-        val hPx = (hDp * dm.density).toInt().coerceAtLeast(1)
-        val sampleText = try {
-            SimpleDateFormat(currentPattern, ULocale.forLanguageTag(currentLocale)).format(Date())
-        } catch (_: Exception) { "\u2014" }
-        prefs.fontSize = ComposeClockRenderer.computeAdjustedFontSize(
-            context, sampleText, wPx, hPx, fontFamily, textStyle,
-            strokeWidth, textDirection, padding,
-            letterSpacing, lineHeight
-        )
-        prefs.fontSizeWidth = wPx
-        prefs.fontSizeHeight = hPx
-
-        kotlinx.coroutines.MainScope().launch {
-            val glanceId = GlanceAppWidgetManager(context).getGlanceIdBy(widgetId)
-            GlanceClockWidget().update(context, glanceId)
-        }
+        commitTextFields()
+        prefs.save(settings)
         GlanceClockWidgetReceiver.startService(context)
     }
 
@@ -395,7 +253,7 @@ private fun ConfigScreen(widgetId: Int) {
     val maxHeightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
 
     // ── Layout ───────────────────────────────────────────────────────────────
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
         // Preview
         val previewBg = wallpaperColor?.let { androidx.compose.ui.graphics.Color(it) }
             ?: MaterialTheme.colorScheme.surfaceVariant
@@ -408,26 +266,12 @@ private fun ConfigScreen(widgetId: Int) {
                 .fillMaxWidth()
                 .height(140.dp)
         }
-        Box(
-            modifier = Modifier
-                .padding(16.dp)
-                .then(previewModifier)
-                .background(previewBg)
-                .onSizeChanged { size ->
-                    previewWidth = size.width
-                    previewHeight = size.height
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            bitmap?.let { bmp ->
-                Image(
-                    bitmap = bmp.asImageBitmap(),
-                    contentDescription = null,
-                    contentScale = ContentScale.FillBounds,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
+        ClockPreview(
+            draft ?: settings,
+            Modifier.padding(16.dp)
+                .heightIn(max = LocalConfiguration.current.screenHeightDp.dp * 0.4f)
+                .then(previewModifier).background(previewBg)
+        )
 
         // Scrollable controls
         Column(
@@ -451,7 +295,10 @@ private fun ConfigScreen(widgetId: Int) {
             androidx.compose.foundation.layout.FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                TextButton(onClick = { activeDialog = ActiveDialog.SavePreset }) {
+                TextButton(onClick = {
+                    commitTextFields()
+                    if (activeDialog == ActiveDialog.None) activeDialog = ActiveDialog.SavePreset
+                }) {
                     Text(stringResource(R.string.config_preset_save))
                 }
                 TextButton(onClick = { activeDialog = ActiveDialog.LoadPreset }) {
@@ -479,32 +326,32 @@ private fun ConfigScreen(widgetId: Int) {
             // ── Clock type ───────────────────────────────────────────────────
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
-                    selected = clockType == "digital",
-                    onClick = { clockType = "digital" },
+                    selected = settings.clockType == "digital",
+                    onClick = { settings = settings.copy(clockType = "digital") },
                     label = { Text(stringResource(R.string.config_clock_type_digital)) }
                 )
                 FilterChip(
-                    selected = clockType == "analog",
-                    onClick = { clockType = "analog" },
+                    selected = settings.clockType == "analog",
+                    onClick = { settings = settings.copy(clockType = "analog") },
                     label = { Text(stringResource(R.string.config_clock_type_analog)) }
                 )
-                if (clockType == "analog") {
+                if (settings.clockType == "analog") {
                     FilterChip(
-                        selected = showRing,
-                        onClick = { showRing = !showRing },
+                        selected = settings.showRing,
+                        onClick = { settings = settings.copy(showRing = !settings.showRing) },
                         label = { Text(stringResource(R.string.config_show_ring)) }
                     )
                     FilterChip(
-                        selected = numeralRotation != "upright",
+                        selected = settings.numeralRotation != "upright",
                         onClick = {
-                            numeralRotation = when (numeralRotation) {
+                            settings = settings.copy(numeralRotation = when (settings.numeralRotation) {
                                 "upright" -> "outward"
                                 "outward" -> "inward"
                                 else -> "upright"
-                            }
+                            })
                         },
                         label = {
-                            Text(when (numeralRotation) {
+                            Text(when (settings.numeralRotation) {
                                 "outward" -> stringResource(R.string.config_rotate_outward)
                                 "inward" -> stringResource(R.string.config_rotate_inward)
                                 else -> stringResource(R.string.config_rotate_numerals)
@@ -532,16 +379,7 @@ private fun ConfigScreen(widgetId: Int) {
                         if (!state.isFocused) {
                             val input = localeText.trim()
                             val tag = input.ifBlank { ClockPrefs.defaultLocaleTag() }
-                            try {
-                                val locale = ULocale.forLanguageTag(tag)
-                                if (locale.language.isEmpty() && tag.isNotEmpty())
-                                    throw IllegalArgumentException("Unrecognised locale tag: $tag")
-                                currentLocale = tag
-                                localeText = tag
-                            } catch (e: Exception) {
-                                activeDialog = ActiveDialog.Error(e.message ?: "Invalid locale")
-                                localeText = currentLocale
-                            }
+                            if (tag != settings.localeTag) applySettings(settings.copy(localeTag = tag))
                         }
                     }
             )
@@ -568,7 +406,7 @@ private fun ConfigScreen(widgetId: Int) {
             Spacer(Modifier.height(16.dp))
 
             // Skeleton and pattern only apply to the digital clock
-            if (clockType == "digital") {
+            if (settings.clockType == "digital") {
                 // ── Skeleton ─────────────────────────────────────────────────
                 Text(
                     stringResource(R.string.config_skeleton_label),
@@ -587,16 +425,14 @@ private fun ConfigScreen(widgetId: Int) {
                     TextButton(onClick = {
                         val skeleton = skeletonText.trim()
                         try {
-                            val locale = ULocale.forLanguageTag(currentLocale)
+                            require(skeleton.length in 1..512)
+                            val locale = ULocale.forLanguageTag(settings.localeTag)
                             val pattern = DateTimePatternGenerator.getInstance(locale)
                                 .getBestPattern(skeleton)
-                            currentPattern = pattern
-                            patternText = escape(pattern)
+                            applySettings(settings.copy(pattern = pattern))
                         } catch (e: Exception) {
                             activeDialog = ActiveDialog.Error(e.message ?: "Invalid skeleton")
-                            skeletonText = DateTimePatternGenerator
-                                .getInstance(ULocale.forLanguageTag(currentLocale))
-                                .getSkeleton(currentPattern)
+                            skeletonText = settings.skeleton()
                         }
                     }) { Text(stringResource(R.string.set)) }
                 }
@@ -618,19 +454,7 @@ private fun ConfigScreen(widgetId: Int) {
                         .onFocusChanged { state ->
                             if (!state.isFocused) {
                                 val pattern = unescape(patternText)
-                                try {
-                                    SimpleDateFormat(
-                                        pattern,
-                                        ULocale.forLanguageTag(currentLocale)
-                                    )
-                                    currentPattern = pattern
-                                    skeletonText = DateTimePatternGenerator
-                                        .getInstance(ULocale.forLanguageTag(currentLocale))
-                                        .getSkeleton(currentPattern)
-                                } catch (e: Exception) {
-                                    activeDialog = ActiveDialog.Error(e.message ?: "Invalid pattern")
-                                    patternText = escape(currentPattern)
-                                }
+                                if (pattern != settings.pattern) applySettings(settings.copy(pattern = pattern))
                             }
                         }
                 )
@@ -639,12 +463,12 @@ private fun ConfigScreen(widgetId: Int) {
 
             // ── Style toolbar ────────────────────────────────────────────────
             StyleToolbar(
-                textStyle = textStyle,
-                onBoldToggle = { bold ->
-                    textStyle = (if (bold) textStyle or Typeface.BOLD else textStyle and Typeface.BOLD.inv())
+                textStyle = settings.textStyle,
+                onBoldToggle = {
+                    settings = settings.copy(textStyle = settings.textStyle xor Typeface.BOLD)
                 },
-                onItalicToggle = { italic ->
-                    textStyle = (if (italic) textStyle or Typeface.ITALIC else textStyle and Typeface.ITALIC.inv())
+                onItalicToggle = {
+                    settings = settings.copy(textStyle = settings.textStyle xor Typeface.ITALIC)
                 },
                 onTextColor = { activeDialog = ActiveDialog.Color(ColorTarget.TEXT) },
                 onBgColor = { activeDialog = ActiveDialog.Color(ColorTarget.BACKGROUND) },
@@ -652,23 +476,23 @@ private fun ConfigScreen(widgetId: Int) {
                 onShadow = { activeDialog = ActiveDialog.Shadow },
                 onStroke = { activeDialog = ActiveDialog.Stroke },
                 onPadding = {
-                    activeDialog = if (clockType == "analog") ActiveDialog.NumeralSize
+                    activeDialog = if (settings.clockType == "analog") ActiveDialog.NumeralSize
                                    else ActiveDialog.Padding
                 },
                 onLetterSpacing = { activeDialog = ActiveDialog.LetterSpacing },
                 onLineHeight = { activeDialog = ActiveDialog.LineHeight },
-                isAnalog = clockType == "analog",
+                isAnalog = settings.clockType == "analog",
                 onHandStroke = { activeDialog = ActiveDialog.HandStroke },
                 onHandLength = { activeDialog = ActiveDialog.HandLength },
-                textDirection = textDirection,
+                textDirection = settings.textDirection,
                 onTextDirection = {
-                    val supportsVertical = ComposeClockRenderer.isVerticalTextSupported()
-                    textDirection = when (textDirection) {
+                    val supportsVertical = settings.clockType == "digital" && ComposeClockRenderer.isVerticalTextSupported()
+                    settings = settings.copy(textDirection = when (settings.textDirection) {
                         "ltr" -> "rtl"
                         "rtl" -> if (supportsVertical) "vertical" else "ltr"
                         "vertical" -> "ltr"
                         else -> "ltr"
-                    }
+                    })
                 }
             )
         }
@@ -676,7 +500,14 @@ private fun ConfigScreen(widgetId: Int) {
 
     // ── Dialogs ──────────────────────────────────────────────────────────────
 
-    val dismiss = { activeDialog = ActiveDialog.None }
+    val dismiss = {
+        draft = null
+        activeDialog = ActiveDialog.None
+    }
+    val confirm = {
+        draft?.let { settings = it }
+        dismiss()
+    }
 
     when (val dialog = activeDialog) {
         ActiveDialog.None -> {}
@@ -691,129 +522,125 @@ private fun ConfigScreen(widgetId: Int) {
                     ColorTarget.STROKE -> "Stroke color"
                 },
                 initialColor = when (target) {
-                    ColorTarget.TEXT -> textColor
-                    ColorTarget.BACKGROUND -> bgColor
-                    ColorTarget.SHADOW -> shadowColor
-                    ColorTarget.STROKE -> strokeColor
+                    ColorTarget.TEXT -> settings.textColor
+                    ColorTarget.BACKGROUND -> settings.backgroundColor
+                    ColorTarget.SHADOW -> settings.shadowColor
+                    ColorTarget.STROKE -> settings.strokeColor
                 },
                 onColorChange = { color ->
                     when (target) {
-                        ColorTarget.TEXT -> textColor = color
-                        ColorTarget.BACKGROUND -> bgColor = color
-                        ColorTarget.SHADOW -> shadowColor = color
-                        ColorTarget.STROKE -> strokeColor = color
+                        ColorTarget.TEXT -> draft = settings.copy(textColor = color)
+                        ColorTarget.BACKGROUND -> draft = settings.copy(backgroundColor = color)
+                        ColorTarget.SHADOW -> draft = settings.copy(shadowColor = color)
+                        ColorTarget.STROKE -> draft = settings.copy(strokeColor = color)
                     }
                 },
                 onDismiss = dismiss,
-                onConfirm = dismiss
+                onConfirm = confirm
             )
         }
 
         ActiveDialog.Shadow -> ShadowDialog(
-            initialRadius = shadowRadius,
-            initialDx = shadowDx,
-            initialDy = shadowDy,
-            initialColor = shadowColor,
+            initialRadius = settings.shadowRadius,
+            initialDx = settings.shadowDx,
+            initialDy = settings.shadowDy,
+            initialColor = settings.shadowColor,
             onPreview = { r, dx, dy, c ->
-                shadowRadius = r; shadowDx = dx; shadowDy = dy; shadowColor = c
+                draft = settings.copy(shadowRadius = r, shadowDx = dx, shadowDy = dy, shadowColor = c)
             },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.Stroke -> StrokeDialog(
-            initialWidth = strokeWidth,
-            initialColor = strokeColor,
-            onPreview = { w, c -> strokeWidth = w; strokeColor = c },
+            initialWidth = settings.strokeWidth,
+            initialColor = settings.strokeColor,
+            onPreview = { w, c -> draft = settings.copy(strokeWidth = w, strokeColor = c) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.HandStroke -> StrokeDialog(
             title = "Hand & ring outline",
-            initialWidth = handStrokeWidth,
-            initialColor = handStrokeColor,
-            onPreview = { w, c -> handStrokeWidth = w; handStrokeColor = c },
+            initialWidth = settings.handStrokeWidth,
+            initialColor = settings.handStrokeColor,
+            onPreview = { w, c -> draft = settings.copy(handStrokeWidth = w, handStrokeColor = c) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.Padding -> PaddingDialog(
-            initialPadding = padding,
-            onPreview = { padding = it },
+            initialPadding = settings.padding,
+            onPreview = { draft = settings.copy(padding = it) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.NumeralSize -> NumeralSizeDialog(
-            initialValue = numeralFontSize,
-            onPreview = { numeralFontSize = it },
+            initialValue = settings.numeralFontSize,
+            onPreview = { draft = settings.copy(numeralFontSize = it) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.HandLength -> HandLengthDialog(
-            initialValue = handLength,
-            onPreview = { handLength = it },
+            initialValue = settings.handLength,
+            onPreview = { draft = settings.copy(handLength = it) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.LetterSpacing -> LetterSpacingDialog(
-            initialValue = letterSpacing,
-            onPreview = { letterSpacing = it },
+            initialValue = settings.letterSpacing,
+            onPreview = { draft = settings.copy(letterSpacing = it) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.LineHeight -> LineHeightDialog(
-            initialValue = lineHeight,
-            onPreview = { lineHeight = it },
+            initialValue = settings.lineHeight,
+            onPreview = { draft = settings.copy(lineHeight = it) },
             onDismiss = dismiss,
-            onConfirm = dismiss
+            onConfirm = confirm
         )
 
         ActiveDialog.Font -> FontDialog(
-            initial = fontFamily,
+            initial = settings.fontFamily,
             onDismiss = dismiss,
             onConfirm = { family ->
-                fontFamily = family
+                settings = settings.copy(fontFamily = family)
                 dismiss()
             }
         )
 
         ActiveDialog.Language -> LanguageDialog(
-            currentLocale = currentLocale,
+            currentLocale = settings.localeTag,
             onLocaleChange = { newTag ->
-                currentLocale = newTag
-                localeText = newTag
+                applySettings(settings.copy(localeTag = newTag))
             },
             onDismiss = dismiss
         )
 
         ActiveDialog.Region -> RegionDialog(
-            currentLocale = currentLocale,
+            currentLocale = settings.localeTag,
             onLocaleChange = { newTag ->
-                currentLocale = newTag
-                localeText = newTag
+                applySettings(settings.copy(localeTag = newTag))
             },
             onDismiss = dismiss
         )
 
         ActiveDialog.NumberSystem -> NumberSystemDialog(
-            currentLocale = currentLocale,
+            currentLocale = settings.localeTag,
             onLocaleChange = { newTag ->
-                currentLocale = newTag
-                localeText = newTag
+                applySettings(settings.copy(localeTag = newTag))
             },
             onDismiss = dismiss
         )
 
         ActiveDialog.CalendarSystem -> CalendarDialog(
-            currentLocale = currentLocale,
+            currentLocale = settings.localeTag,
             onLocaleChange = { newTag ->
-                currentLocale = newTag
-                localeText = newTag
+                applySettings(settings.copy(localeTag = newTag))
             },
             onDismiss = dismiss
         )
@@ -826,7 +653,7 @@ private fun ConfigScreen(widgetId: Int) {
         ActiveDialog.SavePreset -> SavePresetDialog(
             existingNames = store.names(),
             onSave = { name ->
-                store.save(name, snapshotJson())
+                store.save(name, settings)
                 dismiss()
                 Toast.makeText(
                     context,
@@ -840,11 +667,44 @@ private fun ConfigScreen(widgetId: Int) {
         ActiveDialog.LoadPreset -> LoadPresetDialog(
             store = store,
             onApply = { name ->
-                store.load(name)?.let { applySnapshot(it) }
                 dismiss()
+                try {
+                    applySettings(store.load(name, settings))
+                } catch (_: Exception) {
+                    activeDialog = ActiveDialog.Error(context.getString(R.string.config_preset_import_failed))
+                }
             },
             onDismiss = dismiss
         )
+    }
+}
+
+@Composable
+private fun ClockPreview(settings: ClockSettings, modifier: Modifier) {
+    val context = LocalContext.current
+    var size by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
+    // Observe the resolver so a downloaded font also invalidates a date-only preview.
+    val typeface = ComposeClockRenderer.resolveTypeface(context, settings.fontFamily, settings.textStyle)
+    val face by produceState<ClockFace?>(null, settings, size, typeface) {
+        if (size.width <= 0 || size.height <= 0) return@produceState
+        val cadence = ClockSchedule.forClock(settings)
+        while (true) {
+            val now = System.currentTimeMillis()
+            value = withContext(Dispatchers.Default) {
+                settings.render(context, now, size.width, size.height)
+            }
+            delay((cadence.next(now) - System.currentTimeMillis()).coerceAtLeast(1L))
+        }
+    }
+    Box(modifier = modifier.onSizeChanged { size = it }, contentAlignment = Alignment.Center) {
+        face?.let {
+            Image(
+                bitmap = it.image.asImageBitmap(),
+                contentDescription = it.description,
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
     }
 }
 
@@ -1232,7 +1092,11 @@ private fun CalendarDialog(
     val calendarTypes = remember {
         Calendar.getKeywordValuesForLocale("calendar", ULocale.getDefault(), false)
             .toList()
-            .map { id -> id to ldn.keyValueDisplayName("calendar", id) }
+            .mapNotNull { id ->
+                val type = ULocale.toUnicodeLocaleType("ca", id) ?: return@mapNotNull null
+                type to ldn.keyValueDisplayName("calendar", id)
+            }
+            .distinctBy { it.first }
             .sortedBy { it.second.lowercase() }
     }
 
@@ -1295,10 +1159,11 @@ private fun CalendarDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable {
-                                    val newLocale = ULocale.Builder()
-                                        .setLocale(uLocale)
-                                        .setUnicodeLocaleKeyword("ca", id)
-                                        .build()
+                                    val newLocale = try {
+                                        uLocale.withCalendar(id)
+                                    } catch (_: RuntimeException) {
+                                        return@clickable
+                                    }
                                     onLocaleChange(newLocale.toLanguageTag())
                                     onDismiss()
                                 }
@@ -1375,10 +1240,10 @@ private fun StyleToolbar(
         IconButton(onClick = onPadding) {
             Icon(painterResource(R.drawable.format_size_24dp_e3e3e3_fill0_wght400_grad0_opsz24), contentDescription = "Text size")
         }
-        IconButton(onClick = onLetterSpacing) {
+        if (!isAnalog) IconButton(onClick = onLetterSpacing) {
             Icon(painterResource(R.drawable.format_letter_spacing_24dp_e3e3e3_fill0_wght400_grad0_opsz24), contentDescription = "Letter spacing")
         }
-        IconButton(onClick = onLineHeight) {
+        if (!isAnalog && textDirection != "vertical") IconButton(onClick = onLineHeight) {
             Icon(painterResource(R.drawable.format_line_spacing_24dp_e3e3e3_fill0_wght400_grad0_opsz24), contentDescription = "Line height")
         }
         IconButton(onClick = onTextColor) {
@@ -1583,6 +1448,11 @@ private fun ShadowDialog(
     var dyProgress by remember { mutableFloatStateOf(((initialDy + 10f) * 10).coerceIn(0f, 200f)) }
     var color by remember { mutableIntStateOf(initialColor) }
     var pickingColor by remember { mutableStateOf(false) }
+    var previousColor by remember { mutableIntStateOf(initialColor) }
+    fun cancelColor() {
+        color = previousColor
+        pickingColor = false
+    }
 
     val radius = radiusProgress / 10f
     val dx = (dxProgress - 100) / 10f
@@ -1593,7 +1463,7 @@ private fun ShadowDialog(
     }
 
     Dialog(onDismissRequest = {
-        if (pickingColor) pickingColor = false
+        if (pickingColor) cancelColor()
         else { onPreview(initialRadius, initialDx, initialDy, initialColor); onDismiss() }
     }) {
         Surface(
@@ -1624,7 +1494,7 @@ private fun ShadowDialog(
                                 .background(androidx.compose.ui.graphics.Color(color))
                         )
                         Spacer(Modifier.width(8.dp))
-                        TextButton(onClick = { pickingColor = true }) { Text("Pick\u2026") }
+                        TextButton(onClick = { previousColor = color; pickingColor = true }) { Text("Pick\u2026") }
                     }
 
                     Spacer(Modifier.height(16.dp))
@@ -1652,7 +1522,7 @@ private fun ShadowDialog(
                         color = c
                         onPreview(radius, dx, dy, c)
                     },
-                    onBack = { pickingColor = false },
+                    onBack = ::cancelColor,
                     onConfirm = { pickingColor = false }
                 )
             }
@@ -1674,13 +1544,18 @@ private fun StrokeDialog(
     var widthProgress by remember { mutableFloatStateOf((initialWidth * 10).coerceIn(0f, 200f)) }
     var color by remember { mutableIntStateOf(initialColor) }
     var pickingColor by remember { mutableStateOf(false) }
+    var previousColor by remember { mutableIntStateOf(initialColor) }
+    fun cancelColor() {
+        color = previousColor
+        pickingColor = false
+    }
 
     val width = widthProgress / 10f
 
     LaunchedEffect(widthProgress, color) { onPreview(width, color) }
 
     Dialog(onDismissRequest = {
-        if (pickingColor) pickingColor = false
+        if (pickingColor) cancelColor()
         else { onPreview(initialWidth, initialColor); onDismiss() }
     }) {
         Surface(
@@ -1705,7 +1580,7 @@ private fun StrokeDialog(
                                 .background(androidx.compose.ui.graphics.Color(color))
                         )
                         Spacer(Modifier.width(8.dp))
-                        TextButton(onClick = { pickingColor = true }) { Text("Pick\u2026") }
+                        TextButton(onClick = { previousColor = color; pickingColor = true }) { Text("Pick\u2026") }
                     }
 
                     Spacer(Modifier.height(16.dp))
@@ -1732,7 +1607,7 @@ private fun StrokeDialog(
                         color = c
                         onPreview(width, c)
                     },
-                    onBack = { pickingColor = false },
+                    onBack = ::cancelColor,
                     onConfirm = { pickingColor = false }
                 )
             }
@@ -2015,6 +1890,20 @@ private fun SliderRow(
 
 private data class FontEntry(val family: String, val category: String, val subsets: List<String>)
 
+private var cachedFonts: List<FontEntry>? = null
+
+@Synchronized
+private fun fontCatalog(context: Context): List<FontEntry> {
+    cachedFonts?.let { return it }
+    val json = context.assets.open("google_fonts.json").bufferedReader().use { it.readText() }
+    val items = JSONObject(json).getJSONArray("items")
+    return List(items.length()) { i ->
+        val obj = items.getJSONObject(i)
+        val subsets = obj.getJSONArray("subsets")
+        FontEntry(obj.getString("family"), obj.getString("category"), List(subsets.length()) { subsets.getString(it) })
+    }.also { cachedFonts = it }
+}
+
 @Composable
 private fun FontDialog(
     initial: String,
@@ -2101,26 +1990,12 @@ private fun GoogleFontPickerContent(
     onConfirm: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val allFonts = remember {
-        try {
-            val json = context.assets.open("google_fonts.json").bufferedReader().readText()
-            val items = JSONObject(json).getJSONArray("items")
-            (0 until items.length()).map { i ->
-                val obj = items.getJSONObject(i)
-                val subsetsArr = obj.getJSONArray("subsets")
-                FontEntry(
-                    obj.getString("family"),
-                    obj.getString("category"),
-                    (0 until subsetsArr.length()).map { j -> subsetsArr.getString(j) }
-                )
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
+    val allFonts by produceState(initialValue = emptyList<FontEntry>()) {
+        value = withContext(Dispatchers.IO) { fontCatalog(context.applicationContext) }
     }
 
-    val categories = remember { allFonts.map { it.category }.distinct().sorted() }
-    val subsets = remember { allFonts.flatMap { it.subsets }.distinct().sorted() }
+    val categories = remember(allFonts) { allFonts.map { it.category }.distinct().sorted() }
+    val subsets = remember(allFonts) { allFonts.flatMap { it.subsets }.distinct().sorted() }
 
     var query by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf<String?>(null) }
@@ -2128,11 +2003,11 @@ private fun GoogleFontPickerContent(
     var selectedFont by remember { mutableStateOf(initial) }
     var subsetText by remember { mutableStateOf("") }
 
-    val filteredSubsets = remember(subsetText) {
+    val filteredSubsets = remember(subsets, subsetText) {
         if (subsetText.isEmpty()) subsets
         else subsets.filter { it.contains(subsetText, ignoreCase = true) }
     }
-    val filtered = remember(query, selectedCategory, selectedSubset) {
+    val filtered = remember(allFonts, query, selectedCategory, selectedSubset) {
         allFonts.filter { font ->
             (selectedCategory == null || font.category == selectedCategory) &&
                     (selectedSubset == null || selectedSubset in font.subsets) &&
@@ -2378,20 +2253,11 @@ private fun colorToHex(color: Int) = String.format(
 /** Writes the whole preset library to [uri] as pretty JSON. Returns success. */
 private fun writePresets(context: Context, uri: Uri, store: PresetStore): Boolean =
     try {
+        val bytes = store.exportAll().toString().toByteArray()
+        require(bytes.size <= PresetBatch.MAX_BYTES)
         context.contentResolver.openOutputStream(uri)?.use { out ->
-            out.write(store.exportAll().toString(2).toByteArray())
+            out.write(bytes)
         } != null
     } catch (_: Exception) {
         false
-    }
-
-/** Merges presets from [uri] into the store. Returns the count, or -1 on failure. */
-private fun readPresets(context: Context, uri: Uri, store: PresetStore): Int =
-    try {
-        val text = context.contentResolver.openInputStream(uri)?.use {
-            it.readBytes().decodeToString()
-        } ?: return -1
-        store.importAll(JSONObject(text))
-    } catch (_: Exception) {
-        -1
     }

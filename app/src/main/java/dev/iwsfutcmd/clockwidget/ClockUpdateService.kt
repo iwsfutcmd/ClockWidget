@@ -4,149 +4,107 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
-import android.appwidget.AppWidgetManager
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.icu.text.SimpleDateFormat
-import android.icu.util.ULocale
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Calendar
-import java.util.Date
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ClockUpdateService : Service() {
-
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
-    private val handler = Handler(Looper.getMainLooper())
-    private val tick = object : Runnable {
-        override fun run() {
-            serviceScope.launch {
-                GlanceClockWidget.tickAll(this@ClockUpdateService)
-            }
-            handler.postDelayed(this, nextDelay())
-        }
-    }
-
-    private val screenReceiver = object : BroadcastReceiver() {
+    private val scope = CoroutineScope(Dispatchers.Default)
+    private val changes = Channel<Unit>(Channel.CONFLATED)
+    private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> handler.removeCallbacks(tick)
-                Intent.ACTION_SCREEN_ON  -> handler.post(tick)
-            }
+            changes.trySend(Unit)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Clock Widget", NotificationManager.IMPORTANCE_MIN)
+            NotificationChannel(CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW)
                 .apply { setShowBadge(false) }
         )
         startForeground(
-            NOTIF_ID,
-            Notification.Builder(this, CHANNEL_ID)
+            1, Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_popup_sync)
-                .setContentTitle("Clock Widget")
+                .setContentTitle(getString(R.string.app_name))
                 .setOngoing(true)
                 .build()
         )
-
-        registerReceiver(screenReceiver, IntentFilter().apply {
+        ContextCompat.registerReceiver(this, receiver, IntentFilter().apply {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
-        })
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_LOCALE_CHANGED)
+            addAction(ACTION_RELOAD)
+        }, ContextCompat.RECEIVER_NOT_EXPORTED)
+        scope.launch {
+            val power = getSystemService(PowerManager::class.java)
+            changes.receive()
+            while (isActive) {
+                val ids = GlanceClockWidgetReceiver.ids(this@ClockUpdateService)
+                if (ids.isEmpty()) {
+                    stopSelf()
+                    changes.receive()
+                    continue
+                }
+                if (!power.isInteractive) {
+                    changes.receive()
+                    continue
+                }
+                val schedule = WidgetSchedule(ids.associateWith {
+                    ClockPrefs(this@ClockUpdateService, it).load()
+                })
+                // No timer is started until the previous pass has completed.
+                do {
+                    val now = System.currentTimeMillis()
+                    for (id in schedule.due(now)) {
+                        val success = try {
+                            GlanceClockWidget.tick(this@ClockUpdateService, id)
+                            true
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(CHANNEL_ID, "Could not update widget $id", e)
+                            false
+                        }
+                        schedule.updated(id, if (success) now else System.currentTimeMillis(), success)
+                    }
+                    val wait = schedule.nextDelay(System.currentTimeMillis())
+                } while (withTimeoutOrNull(wait) { changes.receive() } == null)
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        handler.removeCallbacks(tick)
-        val pm = getSystemService(POWER_SERVICE) as PowerManager
-        if (pm.isInteractive) handler.post(tick)
+        changes.trySend(Unit)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tick)
-        unregisterReceiver(screenReceiver)
-        serviceScope.cancel()
+        unregisterReceiver(receiver)
+        scope.cancel()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private enum class Granularity { SECOND, MINUTE, HOUR, DAY }
-
-    private fun skeletonGranularity(skeleton: String): Granularity {
-        val chars = skeleton.toSet()
-        return when {
-            chars.any { it in "sSA" }          -> Granularity.SECOND
-            chars.any { it in "m" }            -> Granularity.MINUTE
-            chars.any { it in "hHkKjJCabB" }   -> Granularity.HOUR
-            else                               -> Granularity.DAY
-        }
-    }
-
-    private fun nextDelay(): Long {
-        val ids = AppWidgetManager.getInstance(this)
-            .getAppWidgetIds(ComponentName(this, GlanceClockWidgetReceiver::class.java))
-        if (ids.isEmpty()) return 60_000L
-        val finest = ids
-            .map { skeletonGranularity(ClockPrefs(this, it).skeleton) }
-            .minOrNull() ?: Granularity.MINUTE
-        val now = System.currentTimeMillis()
-        return when (finest) {
-            Granularity.SECOND -> 1_000L - (now % 1_000L)
-            Granularity.MINUTE -> 60_000L - (now % 60_000L)
-            Granularity.HOUR   -> {
-                val cal = Calendar.getInstance()
-                val msIntoHour = (cal.get(Calendar.MINUTE) * 60L + cal.get(Calendar.SECOND)) * 1_000L +
-                    cal.get(Calendar.MILLISECOND)
-                3_600_000L - msIntoHour
-            }
-            Granularity.DAY    -> msUntilNextDayChange(ids, now)
-        }
-    }
-
-    // Probe forward to find when any widget's output actually changes — works for any
-    // calendar system regardless of where the day boundary falls (midnight, sunset, dawn, etc.)
-    private fun msUntilNextDayChange(ids: IntArray, now: Long): Long {
-        var earliest = Long.MAX_VALUE
-        for (id in ids) {
-            val prefs = ClockPrefs(this, id)
-            val sdf = SimpleDateFormat(prefs.pattern, ULocale.forLanguageTag(prefs.localeTag))
-            val baseline = sdf.format(Date(now))
-            for (h in 1..48) {
-                val probe = now + h * 3_600_000L
-                if (sdf.format(Date(probe)) != baseline) {
-                    // Binary-search within this hour down to minute precision
-                    var lo = probe - 3_600_000L
-                    var hi = probe
-                    while (hi - lo > 60_000L) {
-                        val mid = (lo + hi) / 2
-                        if (sdf.format(Date(mid)) == baseline) lo = mid else hi = mid
-                    }
-                    earliest = minOf(earliest, hi)
-                    break
-                }
-            }
-        }
-        return if (earliest == Long.MAX_VALUE) 86_400_000L
-               else (earliest - now).coerceAtLeast(60_000L)
-    }
-
     companion object {
-        private const val NOTIF_ID = 1
         private const val CHANNEL_ID = "clock_widget_updates"
+        const val ACTION_RELOAD = "dev.iwsfutcmd.clockwidget.RELOAD"
     }
 }

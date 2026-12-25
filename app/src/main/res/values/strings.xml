@@ -39,6 +39,10 @@
     <string name="config_preset_none_to_export">No presets to export — save one first.</string>
     <string name="config_preset_exported">Presets exported</string>
     <string name="config_preset_export_failed">Export failed</string>
-    <string name="config_preset_imported">Imported %1$d preset(s)</string>
-    <string name="config_preset_import_failed">Import failed — not a valid presets file.</string>
+    <plurals name="presets_imported">
+        <item quantity="one">Imported %1$d preset</item>
+        <item quantity="other">Imported %1$d presets</item>
+    </plurals>
+    <string name="preview_clock">Clock</string>
+    <string name="config_preset_import_failed">Import failed. Select a valid version 1 presets file up to 2 MiB.</string>
 </resources>
